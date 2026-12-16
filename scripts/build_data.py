@@ -364,8 +364,13 @@ def fetch_cdi() -> dict:
     return out
 
 
-def gerar_historico_patrim(cdi_serie):
+def gerar_historico_patrim(cdi_serie, ancoras_extra=None):
     """Gera serie diaria de cota patrimonial por fundo usando ancoras + CDI BCB.
+
+    ancoras_extra: {ticker: {"data": "YYYY-MM-DD", "cota": float}} -- cota
+    oficial mais recente (PDF Itau / feed Bradesco). Entra como ancora adicional
+    para a serie CRAVAR na cota oficial do dia, mesmo que anchors.json esteja
+    desatualizado. Se a data ja existir em anchors.json, a cota oficial prevalece.
 
     Logica (metodo B - carrego CDI com cravamento):
     - Entre duas ancoras: aplica CDI BCB realizado * yld dia a dia (formato suave
@@ -413,8 +418,15 @@ def gerar_historico_patrim(cdi_serie):
     hoje = datetime.now(timezone.utc).date()
     result = {}
 
+    ancoras_extra = ancoras_extra or {}
+
     for ticker, info in anchors_data.items():
-        ancoras = info.get("ancoras", [])
+        ancoras = list(info.get("ancoras", []))
+        extra = ancoras_extra.get(ticker)
+        if extra and extra.get("data") and extra.get("cota") is not None:
+            ancoras = [a for a in ancoras if a["data"] != extra["data"]]
+            ancoras.append({"data": extra["data"], "cota": float(extra["cota"])})
+            ancoras.sort(key=lambda a: a["data"])
         yld = float(info.get("yld_pct_cdi", 0)) / 100.0
         if not ancoras:
             result[ticker] = []
@@ -590,8 +602,16 @@ def main():
 
     # 4) Cota patrimonial calibrada (interpolacao por ancoras + projecao CDI)
     print("\n=== Gerando historico_patrim ===", flush=True)
+    # Cota oficial mais recente de cada fundo (PDF Itau / feed Bradesco) vira
+    # ancora final, para a serie bater exatamente com a cota oficial.
+    ancoras_extra = {}
+    for t in TICKERS:
+        f = fundos.get(t) or {}
+        if f.get("data_ref") and f.get("cota_patrimonial_ref") is not None:
+            ancoras_extra[t] = {"data": f["data_ref"], "cota": f["cota_patrimonial_ref"]}
+    print(f"  ancoras oficiais do dia: {ancoras_extra}", flush=True)
     try:
-        historico_patrim = gerar_historico_patrim(cdi)
+        historico_patrim = gerar_historico_patrim(cdi, ancoras_extra)
         total = sum(len(v) for v in historico_patrim.values())
         print(f"  OK: {total} pontos em {len(historico_patrim)} fundos", flush=True)
     except Exception as e:
