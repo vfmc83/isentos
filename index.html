@@ -658,7 +658,12 @@ function App({ data }) {
       feriadosSet,
     });
     
-    const cotaPatrimCompleta = [...cotaPatrimReconstr, ...cotaPatrimFut];
+    const cotaPatrimWithReal = cotaPatrimReconstr.map(x => 
+  x.d === meta.data_ref && meta.cota_patrimonial_ref != null 
+    ? { ...x, cota: meta.cota_patrimonial_ref } 
+    : x
+);
+const cotaPatrimCompleta = [...cotaPatrimWithReal, ...cotaPatrimFut];
     const cotaPatrimMap = Object.fromEntries(cotaPatrimCompleta.map(x => [x.d, x.cota]));
     const curvaSaidaMap = Object.fromEntries(curvaSaida.map(x => [x.d, x.valor]));
     const mercadoMap = Object.fromEntries(historicoMercado.map(x => [x.d, x.c]));
