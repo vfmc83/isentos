@@ -126,27 +126,51 @@ FUNDOS_BASE = {
         # (NaN) o Simulador de Yield e o badge do card. Retorno-alvo divulgado
         # pela Bradesco Asset: 95% CDI para quem entrou na oferta primaria.
         "yld_pct_cdi": 95.0,
+        # Precos de liquidacao da oferta (B3, pagina "Bradesco Isento 2031 FIC
+        # FI-Infra - 1a Emissao"): 1a liquidacao R$ 100,00 em 31/03/2026; 2a
+        # liquidacao R$ 101,04 em 30/04/2026. Usados no painel de sensibilidade.
+        "liquidacoes": [
+            {"rotulo": "1ª Liquidação", "data": "2026-03-31", "preco": 100.00},
+            {"rotulo": "2ª Liquidação", "data": "2026-04-30", "preco": 101.04},
+        ],
+        # Custo B3 (emolumentos + liquidacao) por lado, em %, embutido na tabela
+        # de sensibilidade da Bradesco Asset (calibrado: bate com os 33 pontos).
+        "custo_b3_pct": 0.03,
     },
 }
 
-# Feriados B3 / bancários 2025-2029 (fonte: ANBIMA)
-FERIADOS_B3 = [
-    "2025-01-01","2025-03-03","2025-03-04","2025-04-18","2025-04-21","2025-05-01",
-    "2025-06-19","2025-09-07","2025-10-12","2025-11-02","2025-11-15","2025-11-20",
-    "2025-12-24","2025-12-25","2025-12-31",
-    "2026-01-01","2026-02-16","2026-02-17","2026-04-03","2026-04-21","2026-05-01",
-    "2026-06-04","2026-09-07","2026-10-12","2026-11-02","2026-11-15","2026-11-20",
-    "2026-12-24","2026-12-25","2026-12-31",
-    "2027-01-01","2027-02-08","2027-02-09","2027-03-26","2027-04-21","2027-05-01",
-    "2027-05-27","2027-09-07","2027-10-12","2027-11-02","2027-11-15","2027-11-20",
-    "2027-12-24","2027-12-25","2027-12-31",
-    "2028-01-01","2028-02-28","2028-02-29","2028-04-14","2028-04-21","2028-05-01",
-    "2028-06-15","2028-09-07","2028-10-12","2028-11-02","2028-11-15","2028-11-20",
-    "2028-12-25",
-    "2029-01-01","2029-02-12","2029-02-13","2029-03-30","2029-04-21","2029-05-01",
-    "2029-05-31","2029-09-07","2029-10-12","2029-11-02","2029-11-15","2029-11-20",
-    "2029-12-25","2029-12-31",
-]
+# Calendario de dias uteis (convencao ANBIMA): feriados NACIONAIS bancarios.
+# Gerado por regra (fixos + moveis pela Pascoa) em vez de lista digitada:
+#   - 24/12 e 31/12 NAO sao feriados bancarios (o BCB publica CDI nesses dias);
+#     a lista antiga os excluia e perdia 2 dias de CDI por ano na cota.
+#   - a lista antiga parava em 2029; o BISE11 vence em 2031.
+# Usado para CDI, cota patrimonial, DU ate o vencimento e duration.
+def _pascoa(ano: int):
+    a = ano % 19; b = ano // 100; c = ano % 100; d = b // 4; e = b % 4
+    f = (b + 8) // 25; g = (b - f + 1) // 3; h = (19 * a + b - d - g + 15) % 30
+    i = c // 4; k = c % 4; l = (32 + 2 * e + 2 * i - h - k) % 7
+    m = (a + 11 * h + 22 * l) // 451
+    mes = (h + l - 7 * m + 114) // 31
+    dia = ((h + l - 7 * m + 114) % 31) + 1
+    return datetime(ano, mes, dia).date()
+
+
+def feriados_anbima(ano_ini: int, ano_fim: int) -> list:
+    out = []
+    fixos = [(1, 1), (4, 21), (5, 1), (9, 7), (10, 12), (11, 2), (11, 15), (11, 20), (12, 25)]
+    for ano in range(ano_ini, ano_fim + 1):
+        p = _pascoa(ano)
+        datas = [datetime(ano, mm, dd).date() for mm, dd in fixos]
+        # Carnaval (seg e ter), Sexta-feira Santa, Corpus Christi
+        datas += [p - timedelta(days=48), p - timedelta(days=47),
+                  p - timedelta(days=2), p + timedelta(days=60)]
+        out += [x.isoformat() for x in datas]
+    return sorted(set(out))
+
+
+FERIADOS_ANBIMA = feriados_anbima(2025, 2032)
+# Nome antigo mantido: e referenciado no resto do script.
+FERIADOS_B3 = FERIADOS_ANBIMA
 
 
 def contar_du_b3(data_ini_iso: str, data_fim_iso: str) -> int:
@@ -244,33 +268,37 @@ def parse_sensibilidade_pdf(pdf_bytes: bytes) -> dict:
     return out
 
 
-def fetch_bise11_cota() -> dict:
-    """Busca a Cota Patrimonial (dd/mm/aa) do BISE11 no feed publico da Bradesco
-    Asset (mesmo usado pelo widget em bradescoasset.com.br/fundos/bise11/).
-
-    Faz o parse do JSON e procura a frase "Cota Patrimonial (dd/mm/aa): R$ x,xx"
-    em qualquer célula da planilha (em vez de depender de uma chave fixa), pra
-    não quebrar se o layout da planilha mudar.
-
-    Retorna {"data_ref": "YYYY-MM-DD", "cota_patrimonial_ref": float} ou {} se
-    falhar (nesse caso o chamador cai no fallback por ancoras+CDI).
-    """
+def fetch_bise11_feed():
+    """Baixa o JSON do feed publico da Bradesco Asset (mesmo usado pelo widget de
+    sensibilidade em bradescoasset.com.br/fundos/bise11/). Retorna None se falhar."""
     url = f"{BISE11_SENSIBILIDADE_URL}?token={BISE11_SENSIBILIDADE_TOKEN}"
     try:
         raw = http_get(url, accept="application/json")
-        payload = json.loads(raw)
+        return json.loads(raw)
     except Exception as e:
         print(f"    FALHA (fetch feed Bradesco): {e}", flush=True)
-        return {}
+        return None
 
-    # Achata todas as células de texto da planilha num único blob e procura a
-    # frase ali -- json.loads já desfaz o escaping ("\/" -> "/") do payload.
+
+def _bise11_worksheet(payload) -> dict:
+    """Mesma regra do JS do widget: payload.Worksheet ou a 1a chave do objeto."""
+    if not isinstance(payload, dict):
+        return {}
+    ws = payload.get("Worksheet")
+    if not isinstance(ws, dict):
+        chaves = list(payload.keys())
+        ws = payload.get(chaves[0]) if chaves else {}
+    return ws if isinstance(ws, dict) else {}
+
+
+def extrair_bise11_cota(payload) -> dict:
+    """Procura a frase "Cota Patrimonial (dd/mm/aa): R$ x,xx" em qualquer celula
+    da planilha do feed (sem depender de chave fixa).
+    Retorna {"data_ref": "YYYY-MM-DD", "cota_patrimonial_ref": float} ou {}."""
     celulas = []
-    worksheet = payload.get("Worksheet") if isinstance(payload, dict) else None
-    if isinstance(worksheet, dict):
-        for linha in worksheet.values():
-            if isinstance(linha, dict):
-                celulas.extend(str(v) for v in linha.values() if v)
+    for linha in _bise11_worksheet(payload).values():
+        if isinstance(linha, dict):
+            celulas.extend(str(v) for v in linha.values() if v)
     texto = " | ".join(celulas) if celulas else json.dumps(payload, ensure_ascii=False)
 
     m = re.search(
@@ -280,13 +308,205 @@ def fetch_bise11_cota() -> dict:
     if not m:
         print("    FALHA: 'Cota Patrimonial' nao encontrada no feed Bradesco", flush=True)
         return {}
-
     dd, mm, yy, val = m.groups()
     try:
         cota = float(val.replace(".", "").replace(",", "."))
     except ValueError:
         return {}
     return {"data_ref": f"20{yy}-{mm}-{dd}", "cota_patrimonial_ref": cota}
+
+
+def fetch_bise11_cota() -> dict:
+    """Compatibilidade: baixa o feed e extrai so a cota patrimonial."""
+    payload = fetch_bise11_feed()
+    return extrair_bise11_cota(payload) if payload is not None else {}
+
+
+def _num_br(v):
+    """'R$ 109,22' / '91,05%' / '1.234,56' -> float; vazio, '-' ou texto -> None."""
+    if v is None:
+        return None
+    t = re.sub(r"(?i)R\$", "", str(v)).replace("%", "").replace(" ", "").strip()
+    if not t or t == "-":
+        return None
+    if "," in t:
+        t = t.replace(".", "").replace(",", ".")
+    try:
+        x = float(t)
+    except ValueError:
+        return None
+    return x if x == x else None
+
+
+def extrair_bise11_tabela(payload) -> dict:
+    """Le a tabela de sensibilidade do feed com a mesma regra do JS do widget:
+    linha 1 = titulos de grupo, linha 2 = cabecalhos por coluna, linhas >= 3 =
+    dados; 1a coluna com cabecalho = preco de mercado; coluna "DISCLAIMER" e
+    ignorada; demais colunas = % do CDI.
+    Retorna {"colunas": [...], "linhas": [[preco, v1, v2, ...], ...]} ou {}."""
+    ws = _bise11_worksheet(payload)
+    grupos = ws.get("1") or {}
+    hdr = ws.get("2") or {}
+    if not isinstance(hdr, dict) or not hdr:
+        return {}
+
+    def idx_col(letras):
+        n = 0
+        for ch in str(letras).upper():
+            n = 26 * n + (ord(ch) - 64)
+        return n
+
+    cols = sorted([k for k, v in hdr.items() if v is not None and str(v).strip()], key=idx_col)
+    disc = next((k for k in cols if str(hdr[k]).strip().upper() == "DISCLAIMER"), None)
+    col_preco = next((k for k in cols if k != disc), None)
+    cols_val = [k for k in cols if k not in (col_preco, disc)]
+    if col_preco is None or not cols_val:
+        return {}
+
+    linhas = []
+    for chave, linha in ws.items():
+        try:
+            if int(chave) < 3:
+                continue
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(linha, dict):
+            continue
+        preco = _num_br(linha.get(col_preco))
+        if preco is None:
+            continue
+        linhas.append([preco] + [_num_br(linha.get(c)) for c in cols_val])
+    linhas.sort(key=lambda r: r[0])
+
+    colunas = []
+    for c in cols_val:
+        rotulo = str(hdr[c]).strip()
+        grupo = str(grupos.get(c) or "").strip() if isinstance(grupos, dict) else ""
+        col = {"rotulo": rotulo, "grupo": grupo, "tipo": None, "liq_data": None}
+        m = re.search(r"(\d{2})/(\d{2})/(\d{2})", rotulo)
+        if m:
+            col["tipo"] = "venda"
+            col["liq_data"] = f"20{m.group(3)}-{m.group(2)}-{m.group(1)}"
+        elif "venc" in rotulo.lower() or "compra" in grupo.lower():
+            col["tipo"] = "compra"
+        colunas.append(col)
+    if not linhas:
+        return {}
+    return {"colunas": colunas, "linhas": linhas}
+
+
+# ---------------------------------------------------------------------------
+# Metodologia da tabela de sensibilidade da Bradesco Asset (BISE11), obtida por
+# engenharia reversa e validada contra 33 pontos do widget de 16/12/2026
+# (erro maximo 0,008 pp). Espelhada no index.html (painel de sensibilidade).
+#   - Cota de D publicada; pregao em D+1 du; liquidacao financeira D+2 do pregao.
+#   - Custo B3 de 0,03% por lado (venda recebe P*(1-c); compra paga P*(1+c)).
+#   - Venda: P*(1-c)/preco_emissao = prod(1 + p*CDI_t), t em [liquidacao da
+#     oferta, liquidacao da venda), CDI BCB realizado (ultimo CDI nos dias sem dado).
+#   - Compra ate o vencimento: cota(D) capitalizada a yld*CDI projetado (plano)
+#     nos DU de [D, vencimento); %CDI exponencial entre a liquidacao da compra e
+#     o vencimento, sobre o custo P*(1+c).
+# ---------------------------------------------------------------------------
+def _du_intervalo(ini_iso: str, fim_iso: str, feriados_set) -> list:
+    """DU em [ini, fim) -- intervalo semiaberto."""
+    out = []
+    d = datetime.strptime(ini_iso, "%Y-%m-%d").date()
+    fim = datetime.strptime(fim_iso, "%Y-%m-%d").date()
+    while d < fim:
+        if d.weekday() < 5 and d.isoformat() not in feriados_set:
+            out.append(d.isoformat())
+        d += timedelta(days=1)
+    return out
+
+
+def _somar_du(iso: str, k: int, feriados_set) -> str:
+    d = datetime.strptime(iso, "%Y-%m-%d").date()
+    while k > 0:
+        d += timedelta(days=1)
+        if d.weekday() < 5 and d.isoformat() not in feriados_set:
+            k -= 1
+    return d.isoformat()
+
+
+def _pct_cdi_exp(razao: float, cdis: list) -> float:
+    """p (em %) tal que prod(1 + p*cdi_t) = razao."""
+    lo, hi = -2.0, 8.0
+    for _ in range(80):
+        m = (lo + hi) / 2
+        v = 1.0
+        for c in cdis:
+            v *= 1 + m * c
+        if v < razao:
+            lo = m
+        else:
+            hi = m
+    return lo * 100
+
+
+def sens_venda_pct(preco, liq, data_ref, cdi, custo_pct, feriados_set) -> float:
+    ultimo = cdi[max(cdi)] if cdi else 0.0
+    liq_venda = _somar_du(_somar_du(data_ref, 1, feriados_set), 2, feriados_set)
+    cdis = [cdi.get(d, ultimo) for d in _du_intervalo(liq["data"], liq_venda, feriados_set)]
+    return _pct_cdi_exp(preco * (1 - custo_pct / 100) / liq["preco"], cdis)
+
+
+def sens_compra_pct(preco, cota_ref, data_ref, vencimento, yld_pct, cdi_aa, custo_pct, feriados_set) -> float:
+    c = (1 + cdi_aa) ** (1 / 252) - 1
+    liq_compra = _somar_du(_somar_du(data_ref, 1, feriados_set), 2, feriados_set)
+    m = len(_du_intervalo(data_ref, vencimento, feriados_set))
+    n = len(_du_intervalo(liq_compra, vencimento, feriados_set))
+    vf = cota_ref * (1 + yld_pct / 100 * c) ** m
+    return ((vf / (preco * (1 + custo_pct / 100))) ** (1 / n) - 1) / c * 100
+
+
+def montar_sens_oficial(fundo: dict, tabela: dict, cdi: dict) -> dict:
+    """Guarda a tabela oficial, calibra o CDI projetado implicito na coluna de
+    compra e mede a diferenca entre a metodologia e a tabela (amostra de linhas)."""
+    fer = set(FERIADOS_ANBIMA)
+    data_ref = fundo["data_ref"]
+    cota_ref = fundo["cota_patrimonial_ref"]
+    custo = fundo.get("custo_b3_pct", 0.0)
+    linhas = tabela["linhas"]
+    passo = max(1, len(linhas) // 20)
+    amostra = linhas[::passo] + [linhas[-1]]
+
+    out = {"data_ref": data_ref, "cota_ref": cota_ref,
+           "colunas": tabela["colunas"], "linhas": linhas}
+
+    i_compra = next((i for i, c in enumerate(tabela["colunas"]) if c["tipo"] == "compra"), None)
+    if i_compra is not None:
+        pts = [(r[0], r[1 + i_compra]) for r in amostra if r[1 + i_compra] is not None]
+
+        def sse(a):
+            return sum((sens_compra_pct(p, cota_ref, data_ref, fundo["vencimento"],
+                                        fundo["yld_pct_cdi"], a, custo, fer) - v) ** 2
+                       for p, v in pts)
+        lo, hi = 0.03, 0.30
+        g = (5 ** 0.5 - 1) / 2
+        for _ in range(60):
+            x1 = hi - g * (hi - lo)
+            x2 = lo + g * (hi - lo)
+            if sse(x1) < sse(x2):
+                hi = x2
+            else:
+                lo = x1
+        out["cdi_proj_implicito_aa"] = round((lo + hi) / 2 * 100, 3)
+
+    difs = []
+    liqs = {l["data"]: l for l in fundo.get("liquidacoes", [])}
+    for i, col in enumerate(tabela["colunas"]):
+        dif = None
+        if col["tipo"] == "venda" and col["liq_data"] in liqs:
+            dif = max(abs(sens_venda_pct(r[0], liqs[col["liq_data"]], data_ref, cdi, custo, fer) - r[1 + i])
+                      for r in amostra if r[1 + i] is not None)
+        elif col["tipo"] == "compra" and "cdi_proj_implicito_aa" in out:
+            a = out["cdi_proj_implicito_aa"] / 100
+            dif = max(abs(sens_compra_pct(r[0], cota_ref, data_ref, fundo["vencimento"],
+                                          fundo["yld_pct_cdi"], a, custo, fer) - r[1 + i])
+                      for r in amostra if r[1 + i] is not None)
+        difs.append(None if dif is None else round(dif, 3))
+    out["validacao"] = {"max_dif_pp": difs, "linhas_testadas": len(amostra)}
+    return out
 
 
 def fetch_yahoo_historico(ticker: str) -> list:
@@ -415,7 +635,9 @@ def gerar_historico_patrim(cdi_serie, ancoras_extra=None):
         v = cdi_serie.get(iso)
         return v if v is not None else ultimo_cdi
 
-    hoje = datetime.now(timezone.utc).date()
+    # Data de hoje no fuso de Brasilia (sem horario de verao desde 2019). Em UTC,
+    # o build das 21h+ BRT ja caia no dia seguinte e a serie projetava 1 dia a mais.
+    hoje = datetime.now(timezone(timedelta(hours=-3))).date()
     result = {}
 
     ancoras_extra = ancoras_extra or {}
@@ -540,10 +762,20 @@ def main():
     #      widget de bradescoasset.com.br/fundos/bise11/). Se falhar, o card
     #      cai no fallback por âncoras+CDI (seção 4.1 abaixo).
     print("\n=== Buscando Cota Patrimonial BISE11 (Bradesco) ===", flush=True)
-    bise11_live = fetch_bise11_cota()
+    bise11_feed = fetch_bise11_feed()
+    bise11_live = extrair_bise11_cota(bise11_feed) if bise11_feed is not None else {}
+    bise11_tabela = {}
+    if bise11_feed is not None:
+        try:
+            bise11_tabela = extrair_bise11_tabela(bise11_feed)
+            print(f"    tabela de sensibilidade: {len(bise11_tabela.get('linhas', []))} linhas, "
+                  f"colunas {[c['rotulo'] for c in bise11_tabela.get('colunas', [])]}", flush=True)
+        except Exception as e:
+            print(f"    aviso: falha ao ler tabela de sensibilidade: {e}", flush=True)
     if bise11_live:
         fundos["BISE11"]["cota_patrimonial_ref"] = bise11_live["cota_patrimonial_ref"]
         fundos["BISE11"]["data_ref"] = bise11_live["data_ref"]
+        fundos["BISE11"]["cota_fonte"] = "feed Bradesco Asset"
         print(f"    OK: {bise11_live}", flush=True)
     else:
         print("    sem dado novo -- cai no fallback por âncoras+CDI (seção 4.1)", flush=True)
@@ -631,6 +863,7 @@ def main():
         if serie_pat:
             fundos[t]["cota_patrimonial_ref"] = serie_pat[-1]["cota"]
             fundos[t]["data_ref"] = serie_pat[-1]["d"]
+            fundos[t]["cota_fonte"] = "projecao (ancoras + CDI)"
 
     # 4.2) Duration do BISE11 -- sem PDF de sensibilidade (que traz a Duration
     #      pronta pros fundos Itau), entao calculamos: pagamento unico no
@@ -645,6 +878,17 @@ def main():
             )
         except Exception as e:
             print(f"    aviso: falha ao calcular duration BISE11: {e}", flush=True)
+
+    # 4.3) BISE11 -- tabela oficial de sensibilidade (feed Bradesco) + validacao
+    #      da metodologia replicada no painel do dashboard.
+    if bise11_tabela and bise11_live and cdi:
+        try:
+            so = montar_sens_oficial(fundos["BISE11"], bise11_tabela, cdi)
+            fundos["BISE11"]["sens_oficial"] = so
+            print(f"    sensibilidade BISE11: CDI proj implicito {so.get('cdi_proj_implicito_aa')}% a.a.; "
+                  f"dif. max metodologia x tabela (pp) {so['validacao']['max_dif_pp']}", flush=True)
+        except Exception as e:
+            print(f"    aviso: falha ao montar sensibilidade BISE11: {e}", flush=True)
 
     # 5) Monta JSON final
     out = {
