@@ -11,8 +11,11 @@ Gera:
 - data.json na raiz do repositório, lido pelo dashboard React no client
 """
 
+import csv
+import io
 import json
 import re
+import zipfile
 import sys
 import time
 import urllib.request
@@ -81,6 +84,13 @@ FUNDOS_BASE = {
         "vencimento": "2028-09-29",
         "taxa_adm": 0.301,
         "tipo": "FIC FII Cotas Set 28",
+        # Painel de sensibilidade (metodologia das tabelas do Itau, validada):
+        # venda de quem entrou na oferta primaria (preco e data de liquidacao
+        # da "Tabela de Sensibilidade Indicativa"), D+2 e emolumentos B3 0,03%;
+        # compra ate o vencimento sem custo/D+2, CDI = DI futuro implicito.
+        "liquidacoes": [{"rotulo": "Oferta primária", "data": "2025-06-11", "preco": 100.00}],
+        "custo_b3_pct": 0.03,
+        "sens_metodo": "itau",
     },
     "ISEN11": {
         "cnpj": "60.365.845/0001-02",
@@ -91,6 +101,13 @@ FUNDOS_BASE = {
         "vencimento": "2029-03-29",
         "taxa_adm": 0.301,
         "tipo": "FIC FII Cotas Mar 29",
+        # Painel de sensibilidade (metodologia das tabelas do Itau, validada):
+        # venda de quem entrou na oferta primaria (preco e data de liquidacao
+        # da "Tabela de Sensibilidade Indicativa"), D+2 e emolumentos B3 0,03%;
+        # compra ate o vencimento sem custo/D+2, CDI = DI futuro implicito.
+        "liquidacoes": [{"rotulo": "Oferta primária", "data": "2025-06-05", "preco": 100.00}],
+        "custo_b3_pct": 0.03,
+        "sens_metodo": "itau",
     },
     "ISTT11": {
         "cnpj": "61.351.720/0001-96",
@@ -101,6 +118,13 @@ FUNDOS_BASE = {
         "vencimento": "2029-09-28",
         "taxa_adm": 0.361,
         "tipo": "RF Duração Livre Set 29",
+        # Painel de sensibilidade (metodologia das tabelas do Itau, validada):
+        # venda de quem entrou na oferta primaria (preco e data de liquidacao
+        # da "Tabela de Sensibilidade Indicativa"), D+2 e emolumentos B3 0,03%;
+        # compra ate o vencimento sem custo/D+2, CDI = DI futuro implicito.
+        "liquidacoes": [{"rotulo": "Oferta primária", "data": "2025-08-27", "preco": 1000.00}],
+        "custo_b3_pct": 0.03,
+        "sens_metodo": "itau",
     },
     "ISNT11": {
         "cnpj": "60.365.430/0001-39",
@@ -111,9 +135,19 @@ FUNDOS_BASE = {
         "vencimento": "2028-03-29",
         "taxa_adm": 0.361,
         "tipo": "RF Duração Livre Mar 28",
+        # Painel de sensibilidade (metodologia das tabelas do Itau, validada):
+        # venda de quem entrou na oferta primaria (preco e data de liquidacao
+        # da "Tabela de Sensibilidade Indicativa"), D+2 e emolumentos B3 0,03%;
+        # compra ate o vencimento sem custo/D+2, CDI = DI futuro implicito.
+        "liquidacoes": [{"rotulo": "Oferta primária", "data": "2025-11-17", "preco": 1035.16}],
+        "custo_b3_pct": 0.03,
+        "sens_metodo": "itau",
     },
     "BISE11": {
         "cnpj": "64.964.326/0001-11",
+        # CNPJ da classe (RCVM 175) -- e por ele que o fundo aparece no informe
+        # diario da CVM (conferido: cota 109,217666 em 16/12/2026, PL R$ 6,1 bi).
+        "cnpj_classe": "64.964.327/0001-66",
         "nome_completo": "Bradesco Isento 2031",
         "cota_inicial": 100.00,
         "data_liq_primaria": "2026-03-31",
@@ -136,6 +170,7 @@ FUNDOS_BASE = {
         # Custo B3 (emolumentos + liquidacao) por lado, em %, embutido na tabela
         # de sensibilidade da Bradesco Asset (calibrado: bate com os 33 pontos).
         "custo_b3_pct": 0.03,
+        "sens_metodo": "bradesco",
     },
 }
 
@@ -261,6 +296,14 @@ def parse_sensibilidade_pdf(pdf_bytes: bytes) -> dict:
     if m:
         out["qtd_cotas"] = float(m.group(1).replace(".", "").replace(",", "."))
 
+    # Tabela "Sensibilidade ... ao preco no mercado secundario": preco, yield
+    # (% CDI) e yield gross-up (% CDI) -- compra no secundario ate o vencimento.
+    linhas = []
+    for mt in re.finditer(r"(?<![\d.,])(\d{1,3}(?:\.\d{3})*,\d{2}|\d{2,5},\d{2})\s+(\d{1,3},\d{2})\s*%\s+(\d{1,3},\d{2})\s*%", texto):
+        vals = [float(x.replace(".", "").replace(",", ".")) for x in mt.groups()]
+        linhas.append(vals)
+    if linhas:
+        out["tabela"] = sorted({tuple(r) for r in linhas})
     m = re.search(r"Posi[çc][ãa]o em Caixa\s*([\d.,]+)\s*%", texto, re.I)
     if m:
         out["caixa_pct"] = float(m.group(1).replace(",", "."))
@@ -450,27 +493,35 @@ def sens_venda_pct(preco, liq, data_ref, cdi, custo_pct, feriados_set) -> float:
     return _pct_cdi_exp(preco * (1 - custo_pct / 100) / liq["preco"], cdis)
 
 
-def sens_compra_pct(preco, cota_ref, data_ref, vencimento, yld_pct, cdi_aa, custo_pct, feriados_set) -> float:
+def sens_compra_pct(preco, cota_ref, data_ref, vencimento, yld_pct, cdi_aa, custo_pct, feriados_set,
+                    metodo="bradesco") -> float:
+    """bradesco: liquidacao D+2 do pregao (D+1 da cota) e custo B3 na compra.
+    itau: sem D+2 e sem custo (tabela diaria do PDF de sensibilidade do Itau)."""
     c = (1 + cdi_aa) ** (1 / 252) - 1
-    liq_compra = _somar_du(_somar_du(data_ref, 1, feriados_set), 2, feriados_set)
     m = len(_du_intervalo(data_ref, vencimento, feriados_set))
-    n = len(_du_intervalo(liq_compra, vencimento, feriados_set))
+    if metodo == "itau":
+        n, custo = m, 0.0
+    else:
+        liq_compra = _somar_du(_somar_du(data_ref, 1, feriados_set), 2, feriados_set)
+        n, custo = len(_du_intervalo(liq_compra, vencimento, feriados_set)), custo_pct
     vf = cota_ref * (1 + yld_pct / 100 * c) ** m
-    return ((vf / (preco * (1 + custo_pct / 100))) ** (1 / n) - 1) / c * 100
+    return ((vf / (preco * (1 + custo / 100))) ** (1 / n) - 1) / c * 100
 
 
-def montar_sens_oficial(fundo: dict, tabela: dict, cdi: dict) -> dict:
+def montar_sens_oficial(fundo: dict, tabela: dict, cdi: dict, data_ref=None, cota_ref=None,
+                        fonte="") -> dict:
     """Guarda a tabela oficial, calibra o CDI projetado implicito na coluna de
     compra e mede a diferenca entre a metodologia e a tabela (amostra de linhas)."""
     fer = set(FERIADOS_ANBIMA)
-    data_ref = fundo["data_ref"]
-    cota_ref = fundo["cota_patrimonial_ref"]
+    data_ref = data_ref or fundo["data_ref"]
+    cota_ref = cota_ref or fundo["cota_patrimonial_ref"]
     custo = fundo.get("custo_b3_pct", 0.0)
+    metodo = fundo.get("sens_metodo", "bradesco")
     linhas = tabela["linhas"]
     passo = max(1, len(linhas) // 20)
     amostra = linhas[::passo] + [linhas[-1]]
 
-    out = {"data_ref": data_ref, "cota_ref": cota_ref,
+    out = {"data_ref": data_ref, "cota_ref": cota_ref, "fonte": fonte,
            "colunas": tabela["colunas"], "linhas": linhas}
 
     i_compra = next((i for i, c in enumerate(tabela["colunas"]) if c["tipo"] == "compra"), None)
@@ -479,7 +530,7 @@ def montar_sens_oficial(fundo: dict, tabela: dict, cdi: dict) -> dict:
 
         def sse(a):
             return sum((sens_compra_pct(p, cota_ref, data_ref, fundo["vencimento"],
-                                        fundo["yld_pct_cdi"], a, custo, fer) - v) ** 2
+                                        fundo["yld_pct_cdi"], a, custo, fer, metodo) - v) ** 2
                        for p, v in pts)
         lo, hi = 0.03, 0.30
         g = (5 ** 0.5 - 1) / 2
@@ -502,11 +553,118 @@ def montar_sens_oficial(fundo: dict, tabela: dict, cdi: dict) -> dict:
         elif col["tipo"] == "compra" and "cdi_proj_implicito_aa" in out:
             a = out["cdi_proj_implicito_aa"] / 100
             dif = max(abs(sens_compra_pct(r[0], cota_ref, data_ref, fundo["vencimento"],
-                                          fundo["yld_pct_cdi"], a, custo, fer) - r[1 + i])
+                                          fundo["yld_pct_cdi"], a, custo, fer, metodo) - r[1 + i])
                       for r in amostra if r[1 + i] is not None)
         difs.append(None if dif is None else round(dif, 3))
     out["validacao"] = {"max_dif_pp": difs, "linhas_testadas": len(amostra)}
     return out
+
+
+# ---------------------------------------------------------------------------
+# Informe diario da CVM (dados abertos): cota oficial diaria de todos os fundos
+# por CNPJ. Fonte oficial e automatica para as ancoras da cota patrimonial.
+# https://dados.cvm.gov.br/dataset/fi-doc-inf_diario
+# ---------------------------------------------------------------------------
+CVM_INF_DIARIO_URL = "https://dados.cvm.gov.br/dados/FI/DOC/INF_DIARIO/DADOS/inf_diario_fi_{aaaamm}.zip"
+
+
+def _digitos(s) -> str:
+    return re.sub(r"\D", "", str(s or ""))
+
+
+def _num_cvm(v):
+    t = str(v or "").strip()
+    if not t:
+        return None
+    if "," in t and "." not in t:
+        t = t.replace(",", ".")
+    try:
+        return float(t)
+    except ValueError:
+        return None
+
+
+def _meses_cvm(hoje, n=2) -> list:
+    out = []
+    a, m = hoje.year, hoje.month
+    for _ in range(n):
+        out.append(f"{a}{m:02d}")
+        a, m = (a, m - 1) if m > 1 else (a - 1, 12)
+    return out
+
+
+def parse_cvm_inf_diario(zip_bytes: bytes, alvo: dict) -> dict:
+    """alvo: {cnpj_so_digitos: ticker}. Le o CSV do zip em streaming e devolve
+    {ticker: {data_iso: {"cota", "pl", "cotistas"}}} so da classe (sem subclasse)."""
+    out = {}
+    with zipfile.ZipFile(io.BytesIO(zip_bytes)) as z:
+        for nome in z.namelist():
+            if not nome.lower().endswith(".csv"):
+                continue
+            with z.open(nome) as fh:
+                leitor = csv.reader(io.TextIOWrapper(fh, encoding="latin-1", newline=""), delimiter=";")
+                cab = [c.strip().upper().lstrip("\ufeff") for c in next(leitor)]
+                i_cnpj = next(i for i, c in enumerate(cab) if c.startswith("CNPJ_FUNDO"))
+                i_sub = cab.index("ID_SUBCLASSE") if "ID_SUBCLASSE" in cab else None
+                i_dt = cab.index("DT_COMPTC")
+                i_q = cab.index("VL_QUOTA")
+                i_pl = cab.index("VL_PATRIM_LIQ") if "VL_PATRIM_LIQ" in cab else None
+                i_nc = cab.index("NR_COTST") if "NR_COTST" in cab else None
+                for row in leitor:
+                    if len(row) <= max(i_cnpj, i_dt, i_q):
+                        continue
+                    t = alvo.get(_digitos(row[i_cnpj]))
+                    if not t:
+                        continue
+                    if i_sub is not None and i_sub < len(row) and row[i_sub].strip():
+                        continue
+                    cota = _num_cvm(row[i_q])
+                    if not cota:
+                        continue
+                    out.setdefault(t, {})[row[i_dt].strip()[:10]] = {
+                        "cota": cota,
+                        "pl": _num_cvm(row[i_pl]) if i_pl is not None and i_pl < len(row) else None,
+                        "cotistas": _num_cvm(row[i_nc]) if i_nc is not None and i_nc < len(row) else None,
+                    }
+    return out
+
+
+def fetch_cvm_cotas(cnpjs: dict, hoje) -> dict:
+    """cnpjs: {ticker: cnpj}. Baixa o mes atual e o anterior. Retorna
+    {ticker: [{"d", "cota", "pl", "cotistas"}, ...]} ordenado por data."""
+    alvo = {_digitos(c): t for t, c in cnpjs.items() if c}
+    acum = {}
+    for aaaamm in _meses_cvm(hoje):
+        url = CVM_INF_DIARIO_URL.format(aaaamm=aaaamm)
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "application/zip"})
+            with urllib.request.urlopen(req, timeout=180) as r:
+                raw = r.read()
+            parcial = parse_cvm_inf_diario(raw, alvo)
+            print(f"    CVM {aaaamm}: {len(raw) / 1e6:.1f} MB, fundos achados {sorted(parcial)}", flush=True)
+            for t, pts in parcial.items():
+                acum.setdefault(t, {}).update(pts)
+        except Exception as e:
+            print(f"    CVM {aaaamm}: FALHA {e}", flush=True)
+    return {t: [dict(d=d, **v) for d, v in sorted(pts.items())] for t, pts in acum.items()}
+
+
+def cvm_consistente(ticker: str, pontos: list, referencias: list) -> tuple:
+    """Confere se a cota da CVM bate (mesma data, ate 0,02%) com as cotas oficiais
+    ja conhecidas (PDF Itau / ancoras). Sem referencia na mesma data, aceita.
+    Retorna (ok, detalhes)."""
+    por_data = {p["d"]: p["cota"] for p in pontos}
+    detalhes = []
+    ok = True
+    for r in referencias:
+        c = por_data.get(r["data"])
+        if c is None:
+            continue
+        dif = c / r["cota"] - 1
+        detalhes.append(f"{r['data']}: CVM {c:.6f} x ref {r['cota']:.2f} ({dif * 100:+.3f}%)")
+        if abs(dif) > 0.0002:
+            ok = False
+    return ok, detalhes
 
 
 def fetch_yahoo_historico(ticker: str) -> list:
@@ -644,10 +802,14 @@ def gerar_historico_patrim(cdi_serie, ancoras_extra=None):
 
     for ticker, info in anchors_data.items():
         ancoras = list(info.get("ancoras", []))
-        extra = ancoras_extra.get(ticker)
-        if extra and extra.get("data") and extra.get("cota") is not None:
-            ancoras = [a for a in ancoras if a["data"] != extra["data"]]
-            ancoras.append({"data": extra["data"], "cota": float(extra["cota"])})
+        extras = ancoras_extra.get(ticker) or []
+        if isinstance(extras, dict):
+            extras = [extras]
+        extras = [e for e in extras if e and e.get("data") and e.get("cota") is not None]
+        if extras:
+            datas_extra = {e["data"] for e in extras}
+            ancoras = [a for a in ancoras if a["data"] not in datas_extra]
+            ancoras += [{"data": e["data"], "cota": float(e["cota"])} for e in extras]
             ancoras.sort(key=lambda a: a["data"])
         yld = float(info.get("yld_pct_cdi", 0)) / 100.0
         if not ancoras:
@@ -724,12 +886,20 @@ def main():
                   "yld_pct_cdi", "qtd_cotas", "caixa_pct")
     PDF_ESSENCIAIS = ("cota_patrimonial_ref", "pl", "duration", "yld_pct_cdi")
     pdf_status = {}
+    itau_tabelas = {}
     print("\n=== Baixando PDFs Itaú ===", flush=True)
     for t, url in ITAU_PDF_URLS.items():
         print(f"  {t}: {url}", flush=True)
         try:
             pdf_bytes = http_get(url, accept="application/pdf")
             extraido = parse_sensibilidade_pdf(pdf_bytes)
+            tabela_pdf = extraido.pop("tabela", None)
+            if tabela_pdf and extraido.get("data_ref") and extraido.get("cota_patrimonial_ref"):
+                itau_tabelas[t] = {"data_ref": extraido["data_ref"],
+                                   "cota_ref": extraido["cota_patrimonial_ref"],
+                                   "linhas": [list(r) for r in tabela_pdf]}
+            if extraido.get("cota_patrimonial_ref") is not None:
+                fundos[t]["cota_fonte"] = "PDF Itaú"
             for k, v in extraido.items():
                 if v is not None:
                     fundos[t][k] = v
@@ -832,16 +1002,67 @@ def main():
         print(f"  FALHA: {e}", flush=True)
         cdi = {}
 
+    # 3.1) Informe diario CVM -- cota oficial diaria por CNPJ. Acumula no
+    #      data.json (cotas_oficiais) para virar ancora permanente da serie.
+    print("\n=== Informe diario CVM (cota oficial por CNPJ) ===", flush=True)
+    hoje_brt = datetime.now(timezone(timedelta(hours=-3))).date()
+    try:
+        cvm = fetch_cvm_cotas({t: FUNDOS_BASE[t].get("cnpj_classe") or FUNDOS_BASE[t].get("cnpj")
+                               for t in TICKERS}, hoje_brt)
+    except Exception as e:
+        print(f"    FALHA geral CVM: {e}", flush=True)
+        cvm = {}
+    try:
+        with open(Path(__file__).resolve().parent / "anchors.json", encoding="utf-8") as fa:
+            anchors_ref = json.load(fa)
+    except Exception:
+        anchors_ref = {}
+    cotas_oficiais = {t: list(v) for t, v in (prev.get("cotas_oficiais") or {}).items()}
+    cvm_status = {}
+    for t in TICKERS:
+        pts = cvm.get(t) or []
+        if not pts:
+            cvm_status[t] = "sem dados"
+            print(f"    {t}: sem dados na CVM", flush=True)
+            continue
+        refs = list((anchors_ref.get(t) or {}).get("ancoras", []))
+        if fundos[t].get("data_ref") and fundos[t].get("cota_patrimonial_ref") is not None \
+                and fundos[t].get("cota_fonte") != "projecao (ancoras + CDI)":
+            refs.append({"data": fundos[t]["data_ref"], "cota": fundos[t]["cota_patrimonial_ref"]})
+        ok, det = cvm_consistente(t, pts, refs)
+        cvm_status[t] = "ok" if ok else "divergente"
+        print(f"    {t}: {len(pts)} cotas CVM, ultima {pts[-1]['d']} = {pts[-1]['cota']:.6f}; "
+              f"conferencia {'OK' if ok else 'DIVERGENTE (nao usada como ancora)'}: {det}", flush=True)
+        if not ok:
+            continue
+        hist = {p["d"]: p for p in cotas_oficiais.get(t, [])}
+        for p in pts:
+            hist[p["d"]] = {"d": p["d"], "c": round(p["cota"], 6), "f": "CVM"}
+        cotas_oficiais[t] = [hist[d] for d in sorted(hist)]
+        ult = pts[-1]
+        if not fundos[t].get("data_ref") or ult["d"] > fundos[t]["data_ref"] \
+                or fundos[t].get("cota_fonte") == "projecao (ancoras + CDI)":
+            fundos[t]["cota_patrimonial_ref"] = round(ult["cota"], 2)
+            fundos[t]["data_ref"] = ult["d"]
+            fundos[t]["cota_fonte"] = "informe diário CVM"
+            if ult.get("pl"):
+                fundos[t]["pl"] = ult["pl"]
+
     # 4) Cota patrimonial calibrada (interpolacao por ancoras + projecao CDI)
     print("\n=== Gerando historico_patrim ===", flush=True)
-    # Cota oficial mais recente de cada fundo (PDF Itau / feed Bradesco) vira
-    # ancora final, para a serie bater exatamente com a cota oficial.
+    # Cotas oficiais (informe diario CVM acumulado + PDF Itau / feed Bradesco do
+    # dia) viram ancoras: a serie passa exatamente por elas.
     ancoras_extra = {}
     for t in TICKERS:
+        lista = [{"data": p["d"], "cota": p["c"]} for p in cotas_oficiais.get(t, [])]
         f = fundos.get(t) or {}
-        if f.get("data_ref") and f.get("cota_patrimonial_ref") is not None:
-            ancoras_extra[t] = {"data": f["data_ref"], "cota": f["cota_patrimonial_ref"]}
-    print(f"  ancoras oficiais do dia: {ancoras_extra}", flush=True)
+        if f.get("data_ref") and f.get("cota_patrimonial_ref") is not None \
+                and f.get("cota_fonte") not in ("projecao (ancoras + CDI)", "informe diário CVM"):
+            lista = [a for a in lista if a["data"] != f["data_ref"]]
+            lista.append({"data": f["data_ref"], "cota": f["cota_patrimonial_ref"]})
+        if lista:
+            ancoras_extra[t] = lista
+    print(f"  ancoras oficiais extras: { {t: len(v) for t, v in ancoras_extra.items()} }", flush=True)
     try:
         historico_patrim = gerar_historico_patrim(cdi, ancoras_extra)
         total = sum(len(v) for v in historico_patrim.values())
@@ -881,9 +1102,24 @@ def main():
 
     # 4.3) BISE11 -- tabela oficial de sensibilidade (feed Bradesco) + validacao
     #      da metodologia replicada no painel do dashboard.
+    for t, tb in itau_tabelas.items():
+        if not cdi:
+            break
+        try:
+            so = montar_sens_oficial(
+                fundos[t],
+                {"colunas": [{"rotulo": "Yield (CDI%)", "grupo": "Compra no secundário", "tipo": "compra", "liq_data": None},
+                             {"rotulo": "Yield Gross-Up (CDI%)", "grupo": "Compra no secundário", "tipo": "grossup", "liq_data": None}],
+                 "linhas": tb["linhas"]},
+                cdi, data_ref=tb["data_ref"], cota_ref=tb["cota_ref"], fonte="o PDF de sensibilidade do Itaú")
+            fundos[t]["sens_oficial"] = so
+            print(f"    sensibilidade {t} ({tb['data_ref']}, {len(tb['linhas'])} linhas): CDI proj implicito "
+                  f"{so.get('cdi_proj_implicito_aa')}% a.a.; dif. max (pp) {so['validacao']['max_dif_pp']}", flush=True)
+        except Exception as e:
+            print(f"    aviso: falha ao montar sensibilidade {t}: {e}", flush=True)
     if bise11_tabela and bise11_live and cdi:
         try:
-            so = montar_sens_oficial(fundos["BISE11"], bise11_tabela, cdi)
+            so = montar_sens_oficial(fundos["BISE11"], bise11_tabela, cdi, fonte="a tabela da Bradesco Asset")
             fundos["BISE11"]["sens_oficial"] = so
             print(f"    sensibilidade BISE11: CDI proj implicito {so.get('cdi_proj_implicito_aa')}% a.a.; "
                   f"dif. max metodologia x tabela (pp) {so['validacao']['max_dif_pp']}", flush=True)
@@ -899,6 +1135,8 @@ def main():
         "data_geracao": datetime.now(timezone.utc).isoformat(),
         "historico_patrim": historico_patrim,
         "pdf_status": pdf_status,
+        "cotas_oficiais": cotas_oficiais,
+        "cvm_status": cvm_status,
     }
 
     out_json = json.dumps(out, ensure_ascii=False, separators=(",", ":"))
