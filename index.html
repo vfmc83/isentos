@@ -259,12 +259,16 @@ function calcSensibilidade({ preco, fundo, cdiSerie, cdiAaProj, feriadosSet, dat
     const cds = duIntervalo(l.data, liq, feriadosSet).map(s => (cdiSerie[s] != null ? cdiSerie[s] : ultimo));
     return Object.assign({}, l, { pct: pctCdiExp(preco * (1 - custo) / l.preco, cds), du: cds.length });
   });
+  // Compra ate o vencimento. 'itau': como a tabela diaria do PDF do Itau (sem
+  // D+2 e sem custo, prazo desde a data da cota). 'bradesco': liquidacao D+2 e custo B3.
+  const itau = fundo.sens_metodo === 'itau';
   const c = Math.pow(1 + cdiAaProj / 100, 1 / 252) - 1;
   const m = duIntervalo(dataRef, fundo.vencimento, feriadosSet).length;
-  const n = duIntervalo(liq, fundo.vencimento, feriadosSet).length;
+  const n = itau ? m : duIntervalo(liq, fundo.vencimento, feriadosSet).length;
+  const custoCompra = itau ? 0 : custo;
   const vf = cotaRef * Math.pow(1 + (fundo.yld_pct_cdi / 100) * c, m);
-  const compra = n > 0 ? (Math.pow(vf / (preco * (1 + custo)), 1 / n) - 1) / c * 100 : null;
-  return { pregao, liq, vendas, compra, vf, n, custo };
+  const compra = n > 0 ? (Math.pow(vf / (preco * (1 + custoCompra)), 1 / n) - 1) / c * 100 : null;
+  return { pregao, liq, vendas, compra, vf, n, custo, custoCompra };
 }
 function linhaOficial(sens, preco) {
   if (!sens || !Array.isArray(sens.linhas) || !sens.linhas.length) return null;
@@ -461,7 +465,6 @@ function App({ data }) {
   const [s2PrecoVenda, setS2PrecoVenda] = useState('');
   const [s2CorrVenda, setS2CorrVenda] = useState(0);
   const [simCorretagem, setSimCorretagem] = useState(0.5);
-  const [sensTicker, setSensTicker] = useState('BISE11');
   const [sensPreco, setSensPreco] = useState(null);
   const [sensCdiProj, setSensCdiProj] = useState(null);
   const [janelaPreset, setJanelaPreset] = useState('TUDO');
@@ -877,31 +880,34 @@ const cotaPatrimCompleta = [...cotaPatrimWithReal, ...cotaPatrimFut];
     };
   }, [s2PrecoCompra, s2PrecoVenda, s2CorrCompra, s2CorrVenda, s2DataCompra, s2DataVenda, cdiSerie, cdiAaAtual, feriadosSet]);
   const SENS_TICKERS = ALL_TICKERS.filter(t => DATA.fundos[t] && Array.isArray(DATA.fundos[t].liquidacoes) && DATA.fundos[t].liquidacoes.length);
+  // O painel acompanha o fundo selecionado nos cards.
+  const sensTicker = SENS_TICKERS.indexOf(tickerSel) >= 0 ? tickerSel : (SENS_TICKERS[0] || tickerSel);
+  useEffect(() => { setSensPreco(null); setSensCdiProj(null); }, [sensTicker]);
   const sens = useMemo(() => {
     const fundo = DATA.fundos[sensTicker];
     if (!fundo || !fundo.liquidacoes) return null;
     const serie = Object.keys(cdiSerie).length ? cdiSerie : (DATA.cdi_serie || {});
     const ref = referenciaSensibilidade(fundo, DATA.historico_patrim ? DATA.historico_patrim[sensTicker] : null, feriadosSet);
-    const oficial = (fundo.sens_oficial && fundo.sens_oficial.data_ref === ref.dataRef) ? fundo.sens_oficial : null;
+    const tabela = fundo.sens_oficial || null;  // ultima tabela oficial (selo + CDI implicito)
+    const oficial = (tabela && tabela.data_ref === ref.dataRef) ? tabela : null;  // valores do mesmo dia
     // CDI atual pela propria serie (ao vivo ou embutida no data.json): media dos 5 ultimos dias, anualizada.
     const isosSerie = Object.keys(serie).sort().slice(-5);
     const cdiAtualSerie = isosSerie.length
       ? (Math.pow(1 + isosSerie.reduce((acc, k) => acc + serie[k], 0) / isosSerie.length, 252) - 1) * 100
       : cdiAaAtual;
-    const cdiProjAuto = (oficial && oficial.cdi_proj_implicito_aa) ? oficial.cdi_proj_implicito_aa : ((usarManual && cdiStatus !== 'fallback') ? cdiAaAtual : cdiAtualSerie);
+    const cdiProjAuto = (tabela && tabela.cdi_proj_implicito_aa) ? tabela.cdi_proj_implicito_aa : ((usarManual && cdiStatus !== 'fallback') ? cdiAaAtual : cdiAtualSerie);
     const cdiProj = sensCdiProj != null && sensCdiProj > 0 ? sensCdiProj : cdiProjAuto;
     const precoMercado = fundo.ultimo_mercado || ref.cotaRef;
     const preco = sensPreco != null && sensPreco > 0 ? sensPreco : precoMercado;
     const args = { fundo, cdiSerie: serie, cdiAaProj: cdiProj, feriadosSet, dataRef: ref.dataRef, cotaRef: ref.cotaRef, pregao: ref.pregao };
     const atual = calcSensibilidade(Object.assign({ preco }, args));
     const cota = ref.cotaRef;
-    const precosGrade = Array.from(new Set([cota - 0.5, cota - 0.25, cota, cota + 0.25, cota + 0.5, cota + 1, cota + 2, precoMercado]
+    const precosGrade = Array.from(new Set([-0.5, -0.25, 0, 0.25, 0.5, 1, 2].map(x => cota * (1 + x / 100)).concat([precoMercado])
       .map(x => Math.round(x * 100) / 100))).sort((a, b) => a - b);
     const grade = precosGrade.map(p => ({ preco: p, r: calcSensibilidade(Object.assign({ preco: p }, args)), of: linhaOficial(oficial, p) }));
-    const faixa = oficial && oficial.linhas && oficial.linhas.length
-      ? { min: oficial.linhas[0][0], max: oficial.linhas[oficial.linhas.length - 1][0] }
-      : { min: Math.floor(cota - 3), max: Math.ceil(cota + 12) };
-    return { fundo, ref, oficial, cdiProj, cdiProjAuto, preco, precoMercado, atual, grade, faixa, linhaOf: linhaOficial(oficial, preco) };
+    const faixa = { min: Math.floor(Math.min(cota * 0.97, precoMercado * 0.99) * 100) / 100,
+                    max: Math.ceil(Math.max(cota * 1.10, precoMercado * 1.01) * 100) / 100 };
+    return { fundo, ref, tabela, oficial, cdiProj, cdiProjAuto, preco, precoMercado, atual, grade, faixa, linhaOf: linhaOficial(oficial, preco) };
   }, [sensTicker, sensPreco, sensCdiProj, cdiSerie, cdiAaAtual, usarManual, cdiStatus, feriadosSet]);
   const ultimoFechamentoMercado = (historicoMercado && historicoMercado.length)
     ? historicoMercado[historicoMercado.length - 1]
@@ -1175,13 +1181,15 @@ const cotaPatrimCompleta = [...cotaPatrimWithReal, ...cotaPatrimFut];
       </section>
       {SENS_TICKERS.length > 0 && sens && (() => {
         const of = sens.oficial;
+        const tab = sens.tabela;
+        const itau = sens.fundo.sens_metodo === 'itau';
         const ofExato = of && sens.linhaOf && Math.abs(sens.linhaOf[0] - sens.preco) < 0.005 ? sens.linhaOf : null;
         const ofVal = (row, tipo, liqData) => {
           if (!of || !row) return null;
           const i = of.colunas.findIndex(c => c.tipo === tipo && (tipo !== 'venda' || c.liq_data === liqData));
           return i >= 0 ? row[1 + i] : null;
         };
-        const difs = of && of.validacao ? of.validacao.max_dif_pp.filter(x => x != null) : [];
+        const difs = tab && tab.validacao ? tab.validacao.max_dif_pp.filter(x => x != null) : [];
         const difMax = difs.length ? Math.max(...difs) : null;
         const cor = FUNDO_CORES[sensTicker];
         const lbl = { fontSize: 11, color: '#6B7280', textTransform: 'uppercase', fontWeight: 500, letterSpacing: '0.04em' };
@@ -1194,13 +1202,13 @@ const cotaPatrimCompleta = [...cotaPatrimWithReal, ...cotaPatrimFut];
             <Calculator size={18} style={{ color: '#374151' }} />
             <h2 style={{ fontSize: 17, fontWeight: 600, margin: 0 }}>Sensibilidade de Cota — {sensTicker}</h2>
           </div>
-          {of && difMax != null ? (
-            <span style={{ fontSize: 11, padding: '4px 10px', borderRadius: 999, background: difMax <= 0.02 ? '#E1F5EE' : '#FEF3C7', color: difMax <= 0.02 ? '#0F6E56' : '#92400E', fontWeight: 500 }}>
-              {difMax <= 0.02 ? 'Bate com a tabela Bradesco' : 'Diverge da tabela Bradesco'} de {fmtDateBR(of.data_ref)}: dif. máx. {difMax.toFixed(3).replace('.', ',')} pp
+          {tab && difMax != null ? (
+            <span style={{ fontSize: 11, padding: '4px 10px', borderRadius: 999, background: difMax <= 0.05 ? '#E1F5EE' : '#FEF3C7', color: difMax <= 0.05 ? '#0F6E56' : '#92400E', fontWeight: 500 }}>
+              {difMax <= 0.05 ? 'Bate com' : 'Não bate com'} {tab.fonte || 'a tabela oficial'} de {fmtDateBR(tab.data_ref)}: dif. máx. {difMax.toFixed(3).replace('.', ',')} pp
             </span>
           ) : (
             <span style={{ fontSize: 11, padding: '4px 10px', borderRadius: 999, background: '#F3F4F6', color: '#6B7280' }}>
-              Sem tabela oficial do dia para conferir
+              Sem tabela oficial recente para conferir
             </span>
           )}
         </div>
@@ -1211,7 +1219,7 @@ const cotaPatrimCompleta = [...cotaPatrimWithReal, ...cotaPatrimFut];
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))', gap: 12, alignItems: 'flex-end', marginBottom: 10 }}>
           <div>
             <label style={lbl}>Ativo</label>
-            <select value={sensTicker} onChange={ev => { setSensTicker(ev.target.value); setSensPreco(null); setSensCdiProj(null); }}
+            <select value={sensTicker} onChange={ev => setTickerSel(ev.target.value)}
               style={{ ...inp, background: '#FFF' }}>
               {SENS_TICKERS.map(t => (<option key={t} value={t}>{t}</option>))}
             </select>
@@ -1238,7 +1246,10 @@ const cotaPatrimCompleta = [...cotaPatrimWithReal, ...cotaPatrimFut];
 
         {projecao && (
           <div style={{ marginBottom: 12, padding: '8px 12px', background: '#FEF3C7', borderRadius: 8, fontSize: 12, color: '#92400E' }}>
-            Cota patrimonial estimada pela série do dashboard (última cota oficial em anchors.json + {sens.fundo.yld_pct_cdi}% do CDI), porque o site da gestora bloqueia a leitura automática pelo servidor do GitHub. Para cravar, acrescente a cota oficial do dia em scripts/anchors.json.
+            Cota de {fmtDateBR(sens.ref.dataRef)} estimada pela série do dashboard (cotas oficiais + {sens.fundo.yld_pct_cdi}% do CDI).
+            {sens.fundo.cota_fonte && sens.fundo.cota_fonte.indexOf('projecao') < 0
+              ? ` Última cota oficial: ${fmtMoney(sens.fundo.cota_patrimonial_ref)} em ${fmtDateBR(sens.fundo.data_ref)} (${sens.fundo.cota_fonte}).`
+              : ' A gestora não publicou cota acessível ao servidor do GitHub; entra a do informe diário da CVM quando disponível.'}
           </div>
         )}
 
@@ -1249,7 +1260,7 @@ const cotaPatrimCompleta = [...cotaPatrimWithReal, ...cotaPatrimFut];
               <StatCard key={v.data}
                 label={`Venda · ${v.rotulo} (${fmtDateBR(v.data)})`}
                 value={fmtPct(v.pct, 2)}
-                sub={`entrada ${fmtMoney(v.preco)} · ${v.du} DU de CDI${o != null ? ` · Bradesco: ${fmtPct(o, 2)}` : ''}`}
+                sub={`entrada ${fmtMoney(v.preco)} · ${v.du} DU de CDI · gross-up ${fmtPct(v.pct / 0.85, 2)}${o != null ? ` · oficial: ${fmtPct(o, 2)}` : ''}`}
                 accent={cor.dark} />
             );
           })}
@@ -1259,7 +1270,7 @@ const cotaPatrimCompleta = [...cotaPatrimWithReal, ...cotaPatrimFut];
               <StatCard
                 label="Compra no secundário até o vencimento"
                 value={fmtPct(sens.atual.compra, 2)}
-                sub={`gross-up 15%: ${fmtPct(sens.atual.compra / 0.85, 2)}${o != null ? ` · Bradesco: ${fmtPct(o, 2)}` : ''}`}
+                sub={`gross-up 15% (÷0,85): ${fmtPct(sens.atual.compra / 0.85, 2)}${o != null ? ` · oficial: ${fmtPct(o, 2)}` : ''}`}
                 accent={cor.dark} />
             );
           })()}
@@ -1304,7 +1315,10 @@ const cotaPatrimCompleta = [...cotaPatrimWithReal, ...cotaPatrimFut];
         <div style={{ marginTop: 14, padding: '10px 12px', background: '#F9FAFB', borderRadius: 8, fontSize: 11, color: '#6B7280', display: 'flex', alignItems: 'flex-start', gap: 8 }}>
           <Info size={13} style={{ flexShrink: 0, marginTop: 1 }} />
           <span>
-            Metodologia replicada da tabela de sensibilidade da Bradesco Asset (validada em 33 pontos do widget de 16/12/2026, erro máximo de 0,01 pp): pregão no dia útil seguinte à cota publicada e liquidação em D+2; custo B3 de {String(sens.fundo.custo_b3_pct || 0).replace('.', ',')}% por lado; % do CDI exponencial (taxa equivalente diária). Venda: CDI realizado (BCB, série 12) desde a liquidação da oferta, com preços de emissão da B3 ({(sens.fundo.liquidacoes || []).map(l => `${fmtMoney(l.preco)} em ${fmtDateBR(l.data)}`).join('; ')}). Compra: cota patrimonial capitalizada a {sens.fundo.yld_pct_cdi}% do CDI projetado ({fmtPct(sens.cdiProj, 2)} a.a., constante; {of && of.cdi_proj_implicito_aa ? 'implícito na tabela da gestora' : 'CDI atual'}) até {fmtDateBR(sens.fundo.vencimento)}, {sens.atual.n} DU (calendário ANBIMA). Clique numa linha da tabela para simular aquele preço. Simulação indicativa, não é recomendação de investimento; rentabilidade passada e projeções de CDI não garantem resultado futuro.
+            {itau
+              ? <>Metodologia das tabelas de sensibilidade da Itaú Asset. Venda (quem entrou na oferta primária, {(sens.fundo.liquidacoes || []).map(l => `${fmtMoney(l.preco)} em ${fmtDateBR(l.data)}`).join('; ')}): pregão hoje, liquidação em D+2, emolumentos B3 de {String(sens.fundo.custo_b3_pct || 0).replace('.', ',')}%, CDI realizado (BCB, série 12) e último CDI nos dias sem dado; validada nas 4 tabelas indicativas de 06/05/2026 (erro 0,00 pp). Compra até o vencimento: cota patrimonial capitalizada a {sens.fundo.yld_pct_cdi}% do CDI projetado ({fmtPct(sens.cdiProj, 2)} a.a., constante; {tab && tab.cdi_proj_implicito_aa ? `implícito na tabela do PDF de ${fmtDateBR(tab.data_ref)}, que usa o DI futuro` : 'CDI atual'}) até {fmtDateBR(sens.fundo.vencimento)}, {sens.atual.n} DU, sem D+2 e sem custos, como no PDF diário do Itaú.</>
+              : <>Metodologia replicada da tabela de sensibilidade da Bradesco Asset (validada em 33 pontos do widget de 16/12/2026, erro máximo de 0,01 pp): pregão hoje com a cota do dia útil anterior e liquidação em D+2; custo B3 de {String(sens.fundo.custo_b3_pct || 0).replace('.', ',')}% por lado. Venda: CDI realizado (BCB, série 12) desde a liquidação da oferta, com preços de emissão da B3 ({(sens.fundo.liquidacoes || []).map(l => `${fmtMoney(l.preco)} em ${fmtDateBR(l.data)}`).join('; ')}). Compra: cota patrimonial capitalizada a {sens.fundo.yld_pct_cdi}% do CDI projetado ({fmtPct(sens.cdiProj, 2)} a.a., constante; {tab && tab.cdi_proj_implicito_aa ? 'implícito na tabela da gestora' : 'CDI atual'}) até {fmtDateBR(sens.fundo.vencimento)}, {sens.atual.n} DU.</>}
+            {' '}% do CDI exponencial (taxa equivalente diária), calendário ANBIMA. Gross-up = % do CDI ÷ 0,85. Clique numa linha da tabela para simular aquele preço. Simulação indicativa, não é recomendação de investimento; rentabilidade passada e projeções de CDI não garantem resultado futuro.
           </span>
         </div>
       </section>
